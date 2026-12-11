@@ -6,7 +6,7 @@ const crypto = require('crypto');
 const PORT = process.env.PORT || 8080;
 
 // ==========================================
-// 1. 原生 RFC 6455 WebSocket 协议实现（零依赖）
+// 1. 原生 RFC 6455 WebSocket 协议（零依赖）
 // ==========================================
 const clients = new Set();
 
@@ -82,7 +82,7 @@ function parseFrames(buffer, onMessage, onClose) {
 
 const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('3D WSS FPS Server Running');
+    res.end('3D Pro FPS WSS Server Running');
 });
 
 server.on('upgrade', (req, socket) => {
@@ -147,7 +147,7 @@ server.on('upgrade', (req, socket) => {
 });
 
 // ==========================================
-// 2. 数据持久化（账号与好友）
+// 2. 数据持久化（邮箱账号与好友）
 // ==========================================
 const DB_FILE = path.join(__dirname, 'users.json');
 let usersDB = {};
@@ -167,15 +167,15 @@ function hashPassword(pw) {
 }
 
 // ==========================================
-// 3. 3D 地图、道具与战斗逻辑
+// 3. 3D 公共混战 + 1v1决斗 + 立体高台与道具
 // ==========================================
-const ARENA_HALF = 48; // 地图尺寸 (-48 到 +48，共 96x96 米)
+const ARENA_HALF = 48;
 const PLAYER_RADIUS = 1.2;
-const BULLET_SPEED = 1.8;
+const BULLET_SPEED = 2.2;
 const DUEL_WIN_SCORE = 5;
 
 const MAPS = ['cyber_arena', 'desert_ruins', 'ice_fortress'];
-const ITEM_TYPES = ['heal', 'speed', 'damage']; // 医疗包、极速、双倍伤害
+const ITEM_TYPES = ['heal', 'speed', 'damage'];
 
 const onlineUsers = {};
 const players = {};
@@ -188,8 +188,7 @@ function getRandomColor() {
     return `hsl(${Math.floor(Math.random() * 360)}, 85%, 60%)`;
 }
 
-// 为指定房间生成随机道具
-function spawnItemsForRoom(roomId, mapId, count = 6) {
+function spawnItemsForRoom(roomId, mapId, count = 8) {
     items = items.filter(it => it.room !== roomId);
     for (let i = 0; i < count; i++) {
         items.push({
@@ -197,16 +196,16 @@ function spawnItemsForRoom(roomId, mapId, count = 6) {
             room: roomId,
             mapId,
             type: ITEM_TYPES[i % ITEM_TYPES.length],
-            x: (Math.random() - 0.5) * (ARENA_HALF * 1.6),
-            z: (Math.random() - 0.5) * (ARENA_HALF * 1.6),
+            x: (Math.random() - 0.5) * (ARENA_HALF * 1.5),
+            y: 1.2,
+            z: (Math.random() - 0.5) * (ARENA_HALF * 1.5),
             active: true,
             respawnAt: 0
         });
     }
 }
 
-// 初始化三个公共大厅地图的道具
-MAPS.forEach(m => spawnItemsForRoom(`lobby_${m}`, m, 8));
+MAPS.forEach(m => spawnItemsForRoom(`lobby_${m}`, m, 9));
 
 function broadcastToRoom(roomId, data) {
     const frame = encodeFrame(JSON.stringify(data));
@@ -233,7 +232,7 @@ function sendFriendList(email) {
             email: fEmail,
             username: fUser ? fUser.username : fEmail,
             online: isOnline,
-            status: !isOnline ? '离线' : (inDuel ? '1v1决斗中' : '大厅空闲')
+            status: !isOnline ? '离线' : (inDuel ? '1v1决斗中' : '公共大厅')
         };
     });
 
@@ -261,9 +260,9 @@ function spawnPlayerInLobby(email, mapId = 'cyber_arena') {
         username: user.username,
         room: `lobby_${mapId}`,
         mapId,
-        x: (Math.random() - 0.5) * 40,
+        x: (Math.random() - 0.5) * 44,
         y: 1.7,
-        z: (Math.random() - 0.5) * 40,
+        z: (Math.random() - 0.5) * 44,
         yaw: 0,
         pitch: 0,
         hp: 100,
@@ -282,13 +281,13 @@ function startDuel(email1, email2, mapId = 'cyber_arena') {
 
     if (players[email1]) {
         Object.assign(players[email1], {
-            room: roomId, mapId, x: -30, y: 1.7, z: 0, yaw: -Math.PI / 2, hp: 100, score: 0,
+            room: roomId, mapId, x: -32, y: 1.7, z: 0, yaw: -Math.PI / 2, hp: 100, score: 0,
             speedBuffUntil: 0, damageBuffUntil: 0
         });
     }
     if (players[email2]) {
         Object.assign(players[email2], {
-            room: roomId, mapId, x: 30, y: 1.7, z: 0, yaw: Math.PI / 2, hp: 100, score: 0,
+            room: roomId, mapId, x: 32, y: 1.7, z: 0, yaw: Math.PI / 2, hp: 100, score: 0,
             speedBuffUntil: 0, damageBuffUntil: 0
         });
     }
@@ -316,11 +315,16 @@ function endDuel(roomId, winnerEmail, reason = 'normal') {
     if (!room) return;
 
     const { p1, p2, mapId } = room;
+    const scores = {};
+    if (players[p1]) scores[usersDB[p1].username] = players[p1].score;
+    if (players[p2]) scores[usersDB[p2].username] = players[p2].score;
+
     const payload = {
         type: 'duel_end',
         winnerEmail,
         winnerName: winnerEmail && usersDB[winnerEmail] ? usersDB[winnerEmail].username : '无',
-        reason
+        reason,
+        scores
     };
 
     [p1, p2].forEach(email => {
@@ -348,7 +352,7 @@ function handleConnection(ws) {
                 const password = String(data.password || '');
 
                 if (!email || !email.includes('@') || !username || password.length < 4) {
-                    return ws.send({ type: 'auth_error', message: '请填写有效邮箱、昵称及至少4位密码' });
+                    return ws.send({ type: 'auth_error', message: '请填写有效邮箱、名字及至少4位密码' });
                 }
                 if (usersDB[email]) {
                     return ws.send({ type: 'auth_error', message: '该邮箱已被注册' });
@@ -381,8 +385,7 @@ function handleConnection(ws) {
                 ws.send({
                     type: 'login_success',
                     user: { email, username: user.username },
-                    mapId: 'cyber_arena',
-                    arenaHalf: ARENA_HALF
+                    mapId: 'cyber_arena'
                 });
                 sendFriendList(email);
                 return;
@@ -390,7 +393,7 @@ function handleConnection(ws) {
 
             if (!currentUserEmail || !players[currentUserEmail]) return;
 
-            // 切换公共大厅地图
+            // 切换公共混战地图
             if (data.type === 'switch_map') {
                 const p = players[currentUserEmail];
                 if (!p.room.startsWith('lobby_')) {
@@ -399,8 +402,9 @@ function handleConnection(ws) {
                 const targetMap = MAPS.includes(data.mapId) ? data.mapId : 'cyber_arena';
                 p.mapId = targetMap;
                 p.room = `lobby_${targetMap}`;
-                p.x = (Math.random() - 0.5) * 40;
-                p.z = (Math.random() - 0.5) * 40;
+                p.x = (Math.random() - 0.5) * 44;
+                p.y = 1.7;
+                p.z = (Math.random() - 0.5) * 44;
                 ws.send({ type: 'map_changed', mapId: targetMap });
                 return;
             }
@@ -497,7 +501,7 @@ function handleConnection(ws) {
             if (data.type === 'update') {
                 const p = players[currentUserEmail];
                 p.x = Math.max(-ARENA_HALF, Math.min(ARENA_HALF, Number(data.x) || 0));
-                p.y = Math.max(1.7, Math.min(12, Number(data.y) || 1.7));
+                p.y = Math.max(1.7, Math.min(25, Number(data.y) || 1.7));
                 p.z = Math.max(-ARENA_HALF, Math.min(ARENA_HALF, Number(data.z) || 0));
                 p.yaw = Number(data.yaw) || 0;
                 p.pitch = Number(data.pitch) || 0;
@@ -514,14 +518,14 @@ function handleConnection(ws) {
                 bullets.push({
                     room: p.room,
                     ownerId: currentUserEmail,
-                    x: p.x + dirX * 1.5,
-                    y: p.y - 0.2 + dirY * 1.5,
-                    z: p.z + dirZ * 1.5,
+                    x: p.x + dirX * 1.4,
+                    y: p.y - 0.15 + dirY * 1.4,
+                    z: p.z + dirZ * 1.4,
                     vx: dirX * BULLET_SPEED,
                     vy: dirY * BULLET_SPEED,
                     vz: dirZ * BULLET_SPEED,
                     damage: isDoubleDmg ? 50 : 25,
-                    color: isDoubleDmg ? '#facc15' : p.color
+                    color: isDoubleDmg ? '#facc15' : '#38bdf8'
                 });
                 return;
             }
@@ -543,24 +547,21 @@ function handleConnection(ws) {
     };
 }
 
-// 60FPS 游戏主循环
+// 60FPS 主循环
 setInterval(() => {
     const now = Date.now();
 
-    // 1. 道具重生与拾取检测
+    // 1. 道具拾取与刷新
     items.forEach(it => {
-        if (!it.active && now >= it.respawnAt) {
-            it.active = true;
-        }
+        if (!it.active && now >= it.respawnAt) it.active = true;
         if (!it.active) return;
 
         for (const email in players) {
             const p = players[email];
             if (p.room !== it.room) continue;
-            const dist = Math.hypot(p.x - it.x, p.z - it.z);
-            if (dist < 2.2) {
+            if (Math.hypot(p.x - it.x, p.z - it.z) < 2.2 && Math.abs((p.y - 1.7) - (it.y - 1.2)) < 2.5) {
                 it.active = false;
-                it.respawnAt = now + 10000; // 10秒后刷新
+                it.respawnAt = now + 10000;
                 if (it.type === 'heal') p.hp = Math.min(100, p.hp + 50);
                 if (it.type === 'speed') p.speedBuffUntil = now + 8000;
                 if (it.type === 'damage') p.damageBuffUntil = now + 8000;
@@ -577,7 +578,7 @@ setInterval(() => {
         b.y += b.vy;
         b.z += b.vz;
 
-        if (Math.abs(b.x) > ARENA_HALF || Math.abs(b.z) > ARENA_HALF || b.y < 0 || b.y > 30) {
+        if (Math.abs(b.x) > ARENA_HALF || Math.abs(b.z) > ARENA_HALF || b.y < 0 || b.y > 40) {
             bullets.splice(i, 1);
             continue;
         }
@@ -589,14 +590,28 @@ setInterval(() => {
             const dx = b.x - p.x;
             const dy = b.y - (p.y - 0.5);
             const dz = b.z - p.z;
-            if (Math.hypot(dx, dz) < PLAYER_RADIUS && Math.abs(dy) < 1.5) {
+            if (Math.hypot(dx, dz) < PLAYER_RADIUS && Math.abs(dy) < 1.6) {
                 p.hp -= b.damage;
+                // 通知射手命中（触发客户端火花粒子与命中音效）
+                onlineUsers[b.ownerId]?.send({
+                    type: 'hit_confirm',
+                    x: b.x, y: b.y, z: b.z,
+                    damage: b.damage
+                });
                 bullets.splice(i, 1);
 
                 if (p.hp <= 0) {
                     const killer = players[b.ownerId];
                     if (killer) {
                         killer.score += 1;
+                        // 房间内全员击杀播报
+                        broadcastToRoom(b.room, {
+                            type: 'kill_feed',
+                            killer: killer.username,
+                            victim: p.username,
+                            isDouble: b.damage >= 50
+                        });
+
                         if (b.room.startsWith('duel_') && duelRooms[b.room]) {
                             if (killer.score >= DUEL_WIN_SCORE) {
                                 endDuel(b.room, b.ownerId, '率先达到 5 杀获胜！');
@@ -609,11 +624,13 @@ setInterval(() => {
                     p.damageBuffUntil = 0;
                     if (b.room.startsWith('duel_') && duelRooms[b.room]) {
                         const duel = duelRooms[b.room];
-                        p.x = email === duel.p1 ? -30 : 30;
+                        p.x = email === duel.p1 ? -32 : 32;
+                        p.y = 1.7;
                         p.z = 0;
                     } else {
-                        p.x = (Math.random() - 0.5) * 40;
-                        p.z = (Math.random() - 0.5) * 40;
+                        p.x = (Math.random() - 0.5) * 44;
+                        p.y = 1.7;
+                        p.z = (Math.random() - 0.5) * 44;
                     }
                 }
                 break;
@@ -621,7 +638,7 @@ setInterval(() => {
         }
     }
 
-    // 3. 分房间广播状态
+    // 3. 分房间广播状态（包含公共大厅与 1v1 房间）
     const activeRooms = new Set([...MAPS.map(m => `lobby_${m}`), ...Object.keys(duelRooms)]);
     activeRooms.forEach(roomId => {
         const roomPlayers = {};
@@ -649,5 +666,5 @@ setInterval(() => {
 }, 1000 / 60);
 
 server.listen(PORT, () => {
-    console.log(`3D 射击游戏服务器已启动，端口: ${PORT}`);
+    console.log(`3D 射击游戏服务器（公共混战 + 1v1）已启动，端口: ${PORT}`);
 });
