@@ -1,21 +1,167 @@
-const WebSocket = require('ws');
+const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
 const PORT = process.env.PORT || 8080;
-const wss = new WebSocket.Server({ port: PORT });
 
-// --- 数据持久化配置（保存账号与好友关系） ---
+// ==========================================
+// 1. 原生 RFC 6455 WebSocket 协议实现（零依赖）
+// ==========================================
+const clients = new Set();
+
+function encodeFrame(data) {
+    const payload = Buffer.from(data, 'utf8');
+    const len = payload.length;
+    let header;
+
+    if (len < 126) {
+        header = Buffer.alloc(2);
+        header[0] = 0x81; // FIN + Text frame
+        header[1] = len;
+    } else if (len < 65536) {
+        header = Buffer.alloc(4);
+        header[0] = 0x81;
+        header[1] = 126;
+        header.writeUInt16BE(len, 2);
+    } else {
+        header = Buffer.alloc(10);
+        header[0] = 0x81;
+        header[1] = 127;
+        header.writeBigUInt64BE(BigInt(len), 2);
+    }
+    return Buffer.concat([header, payload]);
+}
+
+function parseFrames(buffer, onMessage, onClose) {
+    let offset = 0;
+    while (offset + 2 <= buffer.length) {
+        const byte1 = buffer[offset];
+        const byte2 = buffer[offset + 1];
+        const opcode = byte1 & 0x0f;
+        const isMasked = (byte2 & 0x80) !== 0;
+        let payloadLen = byte2 & 0x7f;
+        let headerLen = 2;
+
+        if (payloadLen === 126) {
+            if (offset + 4 > buffer.length) break;
+            payloadLen = buffer.readUInt16BE(offset + 2);
+            headerLen = 4;
+        } else if (payloadLen === 127) {
+            if (offset + 10 > buffer.length) break;
+            payloadLen = Number(buffer.readBigUInt64BE(offset + 2));
+            headerLen = 10;
+        }
+
+        const maskLen = isMasked ? 4 : 0;
+        const totalLen = headerLen + maskLen + payloadLen;
+        if (offset + totalLen > buffer.length) break;
+
+        if (opcode === 0x8) {
+            onClose();
+            return Buffer.alloc(0);
+        }
+
+        if (opcode === 0x1 || opcode === 0x2) {
+            const payload = Buffer.alloc(payloadLen);
+            if (isMasked) {
+                const mask = buffer.subarray(offset + headerLen, offset + headerLen + 4);
+                const encoded = buffer.subarray(offset + headerLen + 4, offset + totalLen);
+                for (let i = 0; i < payloadLen; i++) {
+                    payload[i] = encoded[i] ^ mask[i % 4];
+                }
+            } else {
+                buffer.copy(payload, 0, offset + headerLen, offset + totalLen);
+            }
+            onMessage(payload.toString('utf8'));
+        }
+
+        offset += totalLen;
+    }
+    return buffer.subarray(offset);
+}
+
+const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('WSS Shooter Server is running (Zero-Dependency Native WebSocket).');
+});
+
+server.on('upgrade', (req, socket) => {
+    const key = req.headers['sec-websocket-key'];
+    if (!key) {
+        socket.destroy();
+        return;
+    }
+
+    const acceptKey = crypto
+        .createHash('sha1')
+        .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+        .digest('base64');
+
+    socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\n' +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${acceptKey}\r\n\r\n`
+    );
+
+    const ws = {
+        socket,
+        isOpen: true,
+        send(obj) {
+            if (this.isOpen && !socket.destroyed) {
+                try {
+                    socket.write(encodeFrame(typeof obj === 'string' ? obj : JSON.stringify(obj)));
+                } catch (e) {
+                    this.isOpen = false;
+                }
+            }
+        }
+    };
+
+    clients.add(ws);
+    handleConnection(ws);
+
+    let recvBuffer = Buffer.alloc(0);
+    socket.on('data', (chunk) => {
+        recvBuffer = Buffer.concat([recvBuffer, chunk]);
+        recvBuffer = parseFrames(
+            recvBuffer,
+            (msg) => ws.onmessage && ws.onmessage(msg),
+            () => {
+                if (ws.isOpen) {
+                    ws.isOpen = false;
+                    clients.delete(ws);
+                    ws.onclose && ws.onclose();
+                    socket.end();
+                }
+            }
+        );
+    });
+
+    const cleanup = () => {
+        if (ws.isOpen) {
+            ws.isOpen = false;
+            clients.delete(ws);
+            ws.onclose && ws.onclose();
+        }
+    };
+
+    socket.on('close', cleanup);
+    socket.on('error', cleanup);
+});
+
+// ==========================================
+// 2. 数据持久化（邮箱注册与好友数据）
+// ==========================================
 const DB_FILE = path.join(__dirname, 'users.json');
-let usersDB = {}; // 结构: { email: { email, username, passwordHash, friends: [], friendRequests: [] } }
+let usersDB = {};
 
 function loadDB() {
     if (fs.existsSync(DB_FILE)) {
         try {
             usersDB = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
         } catch (e) {
-            console.error('读取数据库失败，初始化为空:', e);
             usersDB = {};
         }
     }
@@ -25,57 +171,50 @@ function saveDB() {
     try {
         fs.writeFileSync(DB_FILE, JSON.stringify(usersDB, null, 2));
     } catch (e) {
-        console.error('保存数据库失败:', e);
+        console.error('保存数据失败:', e);
     }
 }
 
 loadDB();
 
-// 密码加密工具
 function hashPassword(password) {
     return crypto.createHash('sha256').update(String(password)).digest('hex');
 }
 
-// --- 游戏世界配置 ---
+// ==========================================
+// 3. 游戏逻辑（大厅混战 + 好友系统 + 1v1决斗）
+// ==========================================
 const MAP_WIDTH = 1200;
 const MAP_HEIGHT = 800;
 const PLAYER_RADIUS = 20;
 const BULLET_SPEED = 13;
 const BULLET_RADIUS = 5;
-const DUEL_WIN_SCORE = 5; // 1v1 先达到5分获胜
+const DUEL_WIN_SCORE = 5;
 
-// 在线状态管理
 const onlineUsers = {}; // email -> ws
-const players = {};     // email -> 玩家战斗实体状态
-let bullets = [];       // 所有房间的子弹，带 room 字段区分 ('lobby' 或 'duel_xxx')
-const duelRooms = {};   // roomId -> { id, p1, p2, scores: { [email]: 0 } }
+const players = {};     // email -> 玩家状态
+let bullets = [];
+const duelRooms = {};   // roomId -> { id, p1, p2 }
 
 function getRandomColor() {
     const hue = Math.floor(Math.random() * 360);
     return `hsl(${hue}, 80%, 60%)`;
 }
 
-// 安全发送单条消息
-function sendTo(ws, data) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify(data));
-    }
-}
-
-// 广播给指定房间内的所有玩家
 function broadcastToRoom(roomId, data) {
-    const msg = JSON.stringify(data);
+    const frame = encodeFrame(JSON.stringify(data));
     for (const email in players) {
         if (players[email].room === roomId) {
             const ws = onlineUsers[email];
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(msg);
+            if (ws && ws.isOpen && !ws.socket.destroyed) {
+                try {
+                    ws.socket.write(frame);
+                } catch (e) {}
             }
         }
     }
 }
 
-// 同步某玩家的好友列表与在线状态
 function sendFriendList(email) {
     const user = usersDB[email];
     const ws = onlineUsers[email];
@@ -101,25 +240,21 @@ function sendFriendList(email) {
         };
     });
 
-    sendTo(ws, {
+    ws.send({
         type: 'friends_update',
         friends: friendsInfo,
         requests: requestsInfo
     });
 }
 
-// 通知该玩家的所有在线好友刷新状态
 function notifyFriendsStatusChange(email) {
     const user = usersDB[email];
     if (!user) return;
     user.friends.forEach(fEmail => {
-        if (onlineUsers[fEmail]) {
-            sendFriendList(fEmail);
-        }
+        if (onlineUsers[fEmail]) sendFriendList(fEmail);
     });
 }
 
-// 初始化玩家进入大厅实体
 function spawnPlayerInLobby(email) {
     const user = usersDB[email];
     players[email] = {
@@ -136,38 +271,20 @@ function spawnPlayerInLobby(email) {
     notifyFriendsStatusChange(email);
 }
 
-// 创建 1v1 决斗房间
 function startDuel(email1, email2) {
     const roomId = `duel_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-    duelRooms[roomId] = {
-        id: roomId,
-        p1: email1,
-        p2: email2,
-        scores: { [email1]: 0, [email2]: 0 }
-    };
+    duelRooms[roomId] = { id: roomId, p1: email1, p2: email2 };
 
-    // 传送玩家1到左侧出生点
     if (players[email1]) {
-        players[email1].room = roomId;
-        players[email1].x = 150;
-        players[email1].y = MAP_HEIGHT / 2;
-        players[email1].hp = 100;
-        players[email1].score = 0;
+        Object.assign(players[email1], { room: roomId, x: 150, y: MAP_HEIGHT / 2, hp: 100, score: 0 });
     }
-
-    // 传送玩家2到右侧出生点
     if (players[email2]) {
-        players[email2].room = roomId;
-        players[email2].x = MAP_WIDTH - 150;
-        players[email2].y = MAP_HEIGHT / 2;
-        players[email2].hp = 100;
-        players[email2].score = 0;
+        Object.assign(players[email2], { room: roomId, x: MAP_WIDTH - 150, y: MAP_HEIGHT / 2, hp: 100, score: 0 });
     }
 
-    // 清理这两个人之前在大厅的子弹
     bullets = bullets.filter(b => b.ownerId !== email1 && b.ownerId !== email2);
 
-    const startPayload = {
+    const payload = {
         type: 'duel_start',
         roomId,
         winScore: DUEL_WIN_SCORE,
@@ -175,20 +292,18 @@ function startDuel(email1, email2) {
         p2: { email: email2, username: usersDB[email2].username }
     };
 
-    sendTo(onlineUsers[email1], startPayload);
-    sendTo(onlineUsers[email2], startPayload);
-
+    onlineUsers[email1]?.send(payload);
+    onlineUsers[email2]?.send(payload);
     notifyFriendsStatusChange(email1);
     notifyFriendsStatusChange(email2);
 }
 
-// 结束 1v1 决斗并返回大厅
 function endDuel(roomId, winnerEmail, reason = 'normal') {
     const room = duelRooms[roomId];
     if (!room) return;
 
     const { p1, p2 } = room;
-    const endPayload = {
+    const payload = {
         type: 'duel_end',
         winnerEmail,
         winnerName: winnerEmail && usersDB[winnerEmail] ? usersDB[winnerEmail].username : '无',
@@ -196,15 +311,15 @@ function endDuel(roomId, winnerEmail, reason = 'normal') {
     };
 
     [p1, p2].forEach(email => {
-        if (onlineUsers[email]) {
-            sendTo(onlineUsers[email], endPayload);
-        }
+        onlineUsers[email]?.send(payload);
         if (players[email]) {
-            players[email].room = 'lobby';
-            players[email].hp = 100;
-            players[email].score = 0;
-            players[email].x = Math.random() * (MAP_WIDTH - 100) + 50;
-            players[email].y = Math.random() * (MAP_HEIGHT - 100) + 50;
+            Object.assign(players[email], {
+                room: 'lobby',
+                hp: 100,
+                score: 0,
+                x: Math.random() * (MAP_WIDTH - 100) + 50,
+                y: Math.random() * (MAP_HEIGHT - 100) + 50
+            });
         }
         notifyFriendsStatusChange(email);
     });
@@ -213,25 +328,23 @@ function endDuel(roomId, winnerEmail, reason = 'normal') {
     delete duelRooms[roomId];
 }
 
-// --- WebSocket 连接处理 ---
-wss.on('connection', (ws) => {
+function handleConnection(ws) {
     let currentUserEmail = null;
 
-    ws.on('message', (rawMsg) => {
+    ws.onmessage = (rawMsg) => {
         try {
             const data = JSON.parse(rawMsg);
 
-            // 1. 邮箱注册
             if (data.type === 'register') {
                 const email = String(data.email || '').trim().toLowerCase();
                 const username = String(data.username || '').trim().slice(0, 12);
                 const password = String(data.password || '');
 
                 if (!email || !email.includes('@') || !username || password.length < 4) {
-                    return sendTo(ws, { type: 'auth_error', message: '请填写有效邮箱、昵称及至少4位密码' });
+                    return ws.send({ type: 'auth_error', message: '请填写有效邮箱、昵称及至少4位密码' });
                 }
                 if (usersDB[email]) {
-                    return sendTo(ws, { type: 'auth_error', message: '该邮箱已被注册' });
+                    return ws.send({ type: 'auth_error', message: '该邮箱已被注册' });
                 }
 
                 usersDB[email] = {
@@ -242,29 +355,27 @@ wss.on('connection', (ws) => {
                     friendRequests: []
                 };
                 saveDB();
-                return sendTo(ws, { type: 'register_success', message: '注册成功，请登录！' });
+                return ws.send({ type: 'register_success', message: '注册成功，请登录！' });
             }
 
-            // 2. 邮箱登录
             if (data.type === 'login') {
                 const email = String(data.email || '').trim().toLowerCase();
                 const password = String(data.password || '');
                 const user = usersDB[email];
 
                 if (!user || user.passwordHash !== hashPassword(password)) {
-                    return sendTo(ws, { type: 'auth_error', message: '邮箱或密码错误' });
+                    return ws.send({ type: 'auth_error', message: '邮箱或密码错误' });
                 }
                 if (onlineUsers[email]) {
-                    return sendTo(ws, { type: 'auth_error', message: '该账号已在其他设备登录' });
+                    return ws.send({ type: 'auth_error', message: '该账号已在其他设备登录' });
                 }
 
                 currentUserEmail = email;
                 onlineUsers[email] = ws;
                 spawnPlayerInLobby(email);
-
                 console.log(`[登录] ${user.username} (${email})`);
 
-                sendTo(ws, {
+                ws.send({
                     type: 'login_success',
                     user: { email, username: user.username },
                     mapWidth: MAP_WIDTH,
@@ -274,17 +385,13 @@ wss.on('connection', (ws) => {
                 return;
             }
 
-            // 以下操作必须先登录
             if (!currentUserEmail || !players[currentUserEmail]) return;
 
-            // 3. 发送好友申请（支持输入好友邮箱或昵称）
             if (data.type === 'add_friend') {
                 const targetQuery = String(data.target || '').trim().toLowerCase();
-                let targetEmail = null;
+                let targetEmail = usersDB[targetQuery] ? targetQuery : null;
 
-                if (usersDB[targetQuery]) {
-                    targetEmail = targetQuery;
-                } else {
+                if (!targetEmail) {
                     for (const e in usersDB) {
                         if (usersDB[e].username.toLowerCase() === targetQuery) {
                             targetEmail = e;
@@ -293,31 +400,24 @@ wss.on('connection', (ws) => {
                     }
                 }
 
-                if (!targetEmail) {
-                    return sendTo(ws, { type: 'toast', message: '未找到该用户（请检查邮箱或昵称）' });
-                }
-                if (targetEmail === currentUserEmail) {
-                    return sendTo(ws, { type: 'toast', message: '不能添加自己为好友' });
-                }
+                if (!targetEmail) return ws.send({ type: 'toast', message: '未找到该用户' });
+                if (targetEmail === currentUserEmail) return ws.send({ type: 'toast', message: '不能添加自己为好友' });
 
                 const me = usersDB[currentUserEmail];
                 const targetUser = usersDB[targetEmail];
 
-                if (me.friends.includes(targetEmail)) {
-                    return sendTo(ws, { type: 'toast', message: '你们已经是好友了' });
-                }
+                if (me.friends.includes(targetEmail)) return ws.send({ type: 'toast', message: '你们已经是好友了' });
                 if (targetUser.friendRequests.includes(currentUserEmail)) {
-                    return sendTo(ws, { type: 'toast', message: '已发送过申请，等待对方确认' });
+                    return ws.send({ type: 'toast', message: '已发送过申请，等待对方确认' });
                 }
 
                 targetUser.friendRequests.push(currentUserEmail);
                 saveDB();
-                sendTo(ws, { type: 'toast', message: `已向 ${targetUser.username} 发送好友申请` });
+                ws.send({ type: 'toast', message: `已向 ${targetUser.username} 发送好友申请` });
                 sendFriendList(targetEmail);
                 return;
             }
 
-            // 4. 处理好友申请（同意/拒绝）
             if (data.type === 'respond_friend') {
                 const fromEmail = data.fromEmail;
                 const accept = Boolean(data.accept);
@@ -329,8 +429,8 @@ wss.on('connection', (ws) => {
                 if (accept && other) {
                     if (!me.friends.includes(fromEmail)) me.friends.push(fromEmail);
                     if (!other.friends.includes(currentUserEmail)) other.friends.push(currentUserEmail);
-                    sendTo(ws, { type: 'toast', message: `已添加 ${other.username} 为好友` });
-                    sendTo(onlineUsers[fromEmail], { type: 'toast', message: `${me.username} 同意了你的好友申请` });
+                    ws.send({ type: 'toast', message: `已添加 ${other.username} 为好友` });
+                    onlineUsers[fromEmail]?.send({ type: 'toast', message: `${me.username} 同意了你的好友申请` });
                 }
                 saveDB();
                 sendFriendList(currentUserEmail);
@@ -338,51 +438,48 @@ wss.on('connection', (ws) => {
                 return;
             }
 
-            // 5. 发起 1v1 决斗邀请
             if (data.type === 'duel_invite') {
                 const targetEmail = data.targetEmail;
                 const mePlayer = players[currentUserEmail];
                 const targetPlayer = players[targetEmail];
 
                 if (!onlineUsers[targetEmail] || !targetPlayer) {
-                    return sendTo(ws, { type: 'toast', message: '对方当前不在线' });
+                    return ws.send({ type: 'toast', message: '对方当前不在线' });
                 }
                 if (mePlayer.room !== 'lobby' || targetPlayer.room !== 'lobby') {
-                    return sendTo(ws, { type: 'toast', message: '你或对方正在决斗中，无法邀请' });
+                    return ws.send({ type: 'toast', message: '你或对方正在决斗中' });
                 }
 
-                sendTo(onlineUsers[targetEmail], {
+                onlineUsers[targetEmail].send({
                     type: 'duel_request',
                     fromEmail: currentUserEmail,
                     fromUsername: usersDB[currentUserEmail].username
                 });
-                sendTo(ws, { type: 'toast', message: '已发送 1v1 决斗邀请，等待对方回应...' });
+                ws.send({ type: 'toast', message: '已发送 1v1 决斗邀请...' });
                 return;
             }
 
-            // 6. 回应 1v1 决斗邀请
             if (data.type === 'duel_response') {
                 const fromEmail = data.fromEmail;
                 const accept = Boolean(data.accept);
 
                 if (!onlineUsers[fromEmail] || !players[fromEmail]) {
-                    return sendTo(ws, { type: 'toast', message: '邀请方已离线' });
+                    return ws.send({ type: 'toast', message: '邀请方已离线' });
                 }
                 if (!accept) {
-                    return sendTo(onlineUsers[fromEmail], {
+                    return onlineUsers[fromEmail].send({
                         type: 'toast',
                         message: `${usersDB[currentUserEmail].username} 拒绝了你的 1v1 邀请`
                     });
                 }
                 if (players[currentUserEmail].room !== 'lobby' || players[fromEmail].room !== 'lobby') {
-                    return sendTo(ws, { type: 'toast', message: '有一方已进入其他决斗' });
+                    return ws.send({ type: 'toast', message: '有一方已进入其他决斗' });
                 }
 
                 startDuel(fromEmail, currentUserEmail);
                 return;
             }
 
-            // 7. 主动退出 1v1 返回大厅
             if (data.type === 'leave_duel') {
                 const room = players[currentUserEmail].room;
                 if (room && room.startsWith('duel_') && duelRooms[room]) {
@@ -393,7 +490,6 @@ wss.on('connection', (ws) => {
                 return;
             }
 
-            // 8. 玩家位置与朝向同步
             if (data.type === 'update') {
                 const p = players[currentUserEmail];
                 p.x = Math.max(PLAYER_RADIUS, Math.min(MAP_WIDTH - PLAYER_RADIUS, Number(data.x) || 0));
@@ -402,7 +498,6 @@ wss.on('connection', (ws) => {
                 return;
             }
 
-            // 9. 发射子弹
             if (data.type === 'shoot') {
                 const p = players[currentUserEmail];
                 bullets.push({
@@ -416,18 +511,15 @@ wss.on('connection', (ws) => {
                 });
                 return;
             }
-
         } catch (err) {
-            console.error('消息处理异常:', err);
+            console.error('消息解析异常:', err);
         }
-    });
+    };
 
-    // 断开连接清理
-    ws.on('close', () => {
+    ws.onclose = () => {
         if (currentUserEmail) {
             console.log(`[下线] ${currentUserEmail}`);
             const p = players[currentUserEmail];
-            // 如果在 1v1 中掉线，判定对手获胜
             if (p && p.room && p.room.startsWith('duel_') && duelRooms[p.room]) {
                 const duel = duelRooms[p.room];
                 const winner = duel.p1 === currentUserEmail ? duel.p2 : duel.p1;
@@ -437,10 +529,10 @@ wss.on('connection', (ws) => {
             delete players[currentUserEmail];
             notifyFriendsStatusChange(currentUserEmail);
         }
-    });
-});
+    };
+}
 
-// --- 60FPS 游戏主循环（按房间隔离物理与状态同步） ---
+// 60FPS 主循环
 setInterval(() => {
     for (let i = bullets.length - 1; i >= 0; i--) {
         const b = bullets[i];
@@ -454,7 +546,6 @@ setInterval(() => {
 
         for (const email in players) {
             const p = players[email];
-            // 只检测同一房间内的其他玩家
             if (p.room !== b.room || email === b.ownerId) continue;
 
             const dist = Math.hypot(b.x - p.x, b.y - p.y);
@@ -466,8 +557,6 @@ setInterval(() => {
                     const killer = players[b.ownerId];
                     if (killer) {
                         killer.score += 1;
-
-                        // 如果是 1v1 房间，检查是否达到获胜分数
                         if (b.room.startsWith('duel_') && duelRooms[b.room]) {
                             if (killer.score >= DUEL_WIN_SCORE) {
                                 endDuel(b.room, b.ownerId, '率先达到 5 杀获胜！');
@@ -476,7 +565,6 @@ setInterval(() => {
                         }
                     }
 
-                    // 重生
                     p.hp = 100;
                     if (b.room.startsWith('duel_') && duelRooms[b.room]) {
                         const duel = duelRooms[b.room];
@@ -492,7 +580,6 @@ setInterval(() => {
         }
     }
 
-    // 收集所有活跃房间（大厅 + 各个 1v1 房间）并分别广播
     const activeRooms = new Set(['lobby', ...Object.keys(duelRooms)]);
     activeRooms.forEach(roomId => {
         const roomPlayers = {};
@@ -512,4 +599,6 @@ setInterval(() => {
     });
 }, 1000 / 60);
 
-console.log(`射击游戏服务端（含注册/好友/1v1）已启动，端口: ${PORT}`);
+server.listen(PORT, () => {
+    console.log(`零依赖射击游戏服务器已启动，监听端口: ${PORT}`);
+});
