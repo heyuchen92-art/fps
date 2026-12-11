@@ -1,0 +1,12 @@
+{
+  "name": "wss-shooter-server",
+  "version": "1.0.0",
+  "description": "Multiplayer 2D shooter WebSocket server with email auth, friends, and 1v1 duel mode",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
