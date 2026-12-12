@@ -167,7 +167,7 @@ function hashPassword(pw) {
 }
 
 // ==========================================
-// 3. 3D 公共混战 + 1v1决斗 + 立体高台与道具
+// 3. 3D 公共混战 + 1v1决斗 + 人机对战支持
 // ==========================================
 const ARENA_HALF = 48;
 const PLAYER_RADIUS = 1.2;
@@ -324,7 +324,8 @@ function endDuel(roomId, winnerEmail, reason = 'normal') {
         winnerEmail,
         winnerName: winnerEmail && usersDB[winnerEmail] ? usersDB[winnerEmail].username : '无',
         reason,
-        scores
+        scores,
+        mapId
     };
 
     [p1, p2].forEach(email => {
@@ -393,10 +394,10 @@ function handleConnection(ws) {
 
             if (!currentUserEmail || !players[currentUserEmail]) return;
 
-            // 切换公共混战地图
+            // 修复：切换公共混战地图（确保状态立即重置并反馈）
             if (data.type === 'switch_map') {
                 const p = players[currentUserEmail];
-                if (!p.room.startsWith('lobby_')) {
+                if (p.room.startsWith('duel_')) {
                     return ws.send({ type: 'toast', message: '1v1 决斗中无法切换地图' });
                 }
                 const targetMap = MAPS.includes(data.mapId) ? data.mapId : 'cyber_arena';
@@ -405,7 +406,35 @@ function handleConnection(ws) {
                 p.x = (Math.random() - 0.5) * 44;
                 p.y = 1.7;
                 p.z = (Math.random() - 0.5) * 44;
-                ws.send({ type: 'map_changed', mapId: targetMap });
+                ws.send({ type: 'map_changed', mapId: targetMap, x: p.x, z: p.z });
+                return;
+            }
+
+            // 人机受伤扣血同步（允许玩家与本地 AI 机器人对枪时受击）
+            if (data.type === 'bot_damage') {
+                const p = players[currentUserEmail];
+                const dmg = Math.min(50, Math.max(1, Number(data.damage) || 10));
+                p.hp -= dmg;
+                if (p.hp <= 0) {
+                    p.hp = 100;
+                    p.x = (Math.random() - 0.5) * 44;
+                    p.y = 1.7;
+                    p.z = (Math.random() - 0.5) * 44;
+                    ws.send({ type: 'kill_feed', killer: data.botName || '🤖 战术机器人', victim: p.username, isDouble: false });
+                }
+                return;
+            }
+
+            // 击杀机器人加分同步
+            if (data.type === 'bot_killed') {
+                const p = players[currentUserEmail];
+                p.score += 1;
+                broadcastToRoom(p.room, {
+                    type: 'kill_feed',
+                    killer: p.username,
+                    victim: data.botName || '🤖 战术机器人',
+                    isDouble: Boolean(data.isDouble)
+                });
                 return;
             }
 
@@ -514,6 +543,7 @@ function handleConnection(ws) {
                 const dirY = Math.sin(p.pitch);
                 const dirZ = -Math.cos(p.yaw) * Math.cos(p.pitch);
                 const isDoubleDmg = Date.now() < p.damageBuffUntil;
+                const baseDmg = data.weapon === 2 ? 75 : 25;
 
                 bullets.push({
                     room: p.room,
@@ -524,8 +554,8 @@ function handleConnection(ws) {
                     vx: dirX * BULLET_SPEED,
                     vy: dirY * BULLET_SPEED,
                     vz: dirZ * BULLET_SPEED,
-                    damage: isDoubleDmg ? 50 : 25,
-                    color: isDoubleDmg ? '#facc15' : '#38bdf8'
+                    damage: isDoubleDmg ? baseDmg * 2 : baseDmg,
+                    color: isDoubleDmg ? '#facc15' : (data.weapon === 2 ? '#f43f5e' : '#38bdf8')
                 });
                 return;
             }
@@ -551,7 +581,6 @@ function handleConnection(ws) {
 setInterval(() => {
     const now = Date.now();
 
-    // 1. 道具拾取与刷新
     items.forEach(it => {
         if (!it.active && now >= it.respawnAt) it.active = true;
         if (!it.active) return;
@@ -571,7 +600,6 @@ setInterval(() => {
         }
     });
 
-    // 2. 子弹飞行与 3D 命中检测
     for (let i = bullets.length - 1; i >= 0; i--) {
         const b = bullets[i];
         b.x += b.vx;
@@ -592,7 +620,6 @@ setInterval(() => {
             const dz = b.z - p.z;
             if (Math.hypot(dx, dz) < PLAYER_RADIUS && Math.abs(dy) < 1.6) {
                 p.hp -= b.damage;
-                // 通知射手命中（触发客户端火花粒子与命中音效）
                 onlineUsers[b.ownerId]?.send({
                     type: 'hit_confirm',
                     x: b.x, y: b.y, z: b.z,
@@ -604,7 +631,6 @@ setInterval(() => {
                     const killer = players[b.ownerId];
                     if (killer) {
                         killer.score += 1;
-                        // 房间内全员击杀播报
                         broadcastToRoom(b.room, {
                             type: 'kill_feed',
                             killer: killer.username,
@@ -638,7 +664,6 @@ setInterval(() => {
         }
     }
 
-    // 3. 分房间广播状态（包含公共大厅与 1v1 房间）
     const activeRooms = new Set([...MAPS.map(m => `lobby_${m}`), ...Object.keys(duelRooms)]);
     activeRooms.forEach(roomId => {
         const roomPlayers = {};
@@ -666,5 +691,5 @@ setInterval(() => {
 }, 1000 / 60);
 
 server.listen(PORT, () => {
-    console.log(`3D 射击游戏服务器（公共混战 + 1v1）已启动，端口: ${PORT}`);
+    console.log(`3D 射击游戏服务器（公共混战 + 1v1 + 人机支持）已启动，端口: ${PORT}`);
 });
