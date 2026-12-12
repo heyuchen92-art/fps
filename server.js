@@ -167,7 +167,51 @@ function hashPassword(pw) {
 }
 
 // ==========================================
-// 3. 3D 公共混战 + 1v1决斗 + 人机对战支持
+// 3. 安全随机复活点检测（防止刷新/复活卡进方块）
+// ==========================================
+const MAP_OBSTACLES = {
+    cyber_arena: [
+        { x: -12, z: 12, w: 5, d: 3 }, { x: 12, z: -12, w: 5, d: 3 },
+        { x: -16, z: 0, w: 3, d: 7 }, { x: 16, z: 0, w: 3, d: 7 },
+        { x: -24, z: -24, w: 16, d: 16 }, { x: 24, z: 24, w: 16, d: 16 },
+        { x: 0, z: 0, w: 18, d: 18 }
+    ],
+    desert_ruins: [
+        { x: -12, z: 0, w: 4, d: 14 }, { x: 12, z: 0, w: 4, d: 14 },
+        { x: 0, z: -18, w: 14, d: 3 }, { x: 0, z: 18, w: 14, d: 3 },
+        { x: -24, z: -24, w: 16, d: 16 }, { x: 24, z: 24, w: 16, d: 16 },
+        { x: 0, z: 0, w: 18, d: 18 }
+    ],
+    ice_fortress: [
+        { x: -14, z: -14, w: 6, d: 6 }, { x: 14, z: 14, w: 6, d: 6 },
+        { x: -14, z: 14, w: 6, d: 6 }, { x: 14, z: -14, w: 6, d: 6 },
+        { x: -24, z: -24, w: 16, d: 16 }, { x: 24, z: 24, w: 16, d: 16 },
+        { x: 0, z: 0, w: 18, d: 18 }
+    ]
+};
+
+function getSafeRandomSpawn(mapId) {
+    const obsList = MAP_OBSTACLES[mapId] || MAP_OBSTACLES.cyber_arena;
+    const margin = 2.5;
+
+    for (let attempt = 0; attempt < 80; attempt++) {
+        const rx = (Math.random() - 0.5) * 80;
+        const rz = (Math.random() - 0.5) * 80;
+        let blocked = false;
+
+        for (const b of obsList) {
+            if (Math.abs(rx - b.x) < (b.w / 2 + margin) && Math.abs(rz - b.z) < (b.d / 2 + margin)) {
+                blocked = true;
+                break;
+            }
+        }
+        if (!blocked) return { x: rx, z: rz };
+    }
+    return { x: 0, z: 36 };
+}
+
+// ==========================================
+// 4. 地图投票系统 & 房间管理
 // ==========================================
 const ARENA_HALF = 48;
 const PLAYER_RADIUS = 1.2;
@@ -176,6 +220,10 @@ const DUEL_WIN_SCORE = 5;
 
 const MAPS = ['cyber_arena', 'desert_ruins', 'ice_fortress'];
 const ITEM_TYPES = ['heal', 'speed', 'damage'];
+
+let currentPublicMap = 'cyber_arena';
+const mapVotes = {}; // email -> mapId
+let voteRoundEndsAt = Date.now() + 45000;
 
 const onlineUsers = {};
 const players = {};
@@ -188,24 +236,90 @@ function getRandomColor() {
     return `hsl(${Math.floor(Math.random() * 360)}, 85%, 60%)`;
 }
 
+function getVoteSummary() {
+    const counts = { cyber_arena: 0, desert_ruins: 0, ice_fortress: 0 };
+    for (const email in mapVotes) {
+        if (onlineUsers[email] && counts[mapVotes[email]] !== undefined) {
+            counts[mapVotes[email]]++;
+        }
+    }
+    return {
+        type: 'vote_update',
+        currentMap: currentPublicMap,
+        counts,
+        timeLeft: Math.max(0, Math.ceil((voteRoundEndsAt - Date.now()) / 1000))
+    };
+}
+
+function broadcastAllOnline(data) {
+    const frame = encodeFrame(JSON.stringify(data));
+    for (const email in onlineUsers) {
+        const ws = onlineUsers[email];
+        if (ws && ws.isOpen && !ws.socket.destroyed) {
+            try { ws.socket.write(frame); } catch (e) {}
+        }
+    }
+}
+
+// 每秒广播投票倒计时，每 45 秒自动结算高票地图
+setInterval(() => {
+    const now = Date.now();
+    if (now >= voteRoundEndsAt) {
+        const summary = getVoteSummary();
+        let bestMap = currentPublicMap;
+        let maxVotes = -1;
+        for (const m of MAPS) {
+            if (summary.counts[m] > maxVotes) {
+                maxVotes = summary.counts[m];
+                bestMap = m;
+            }
+        }
+        // 清空本轮投票，开启下一轮 45 秒
+        for (const k in mapVotes) delete mapVotes[k];
+        voteRoundEndsAt = now + 45000;
+
+        if (bestMap !== currentPublicMap && maxVotes > 0) {
+            currentPublicMap = bestMap;
+            spawnItemsForRoom('public_lobby', currentPublicMap, 9);
+            for (const email in players) {
+                if (players[email].room === 'public_lobby') {
+                    const spawn = getSafeRandomSpawn(currentPublicMap);
+                    players[email].mapId = currentPublicMap;
+                    players[email].x = spawn.x;
+                    players[email].y = 1.7;
+                    players[email].z = spawn.z;
+                    onlineUsers[email]?.send({
+                        type: 'public_map_switched',
+                        mapId: currentPublicMap,
+                        x: spawn.x,
+                        z: spawn.z
+                    });
+                }
+            }
+        }
+    }
+    broadcastAllOnline(getVoteSummary());
+}, 1000);
+
 function spawnItemsForRoom(roomId, mapId, count = 8) {
     items = items.filter(it => it.room !== roomId);
     for (let i = 0; i < count; i++) {
+        const pt = getSafeRandomSpawn(mapId);
         items.push({
             id: nextItemId++,
             room: roomId,
             mapId,
             type: ITEM_TYPES[i % ITEM_TYPES.length],
-            x: (Math.random() - 0.5) * (ARENA_HALF * 1.5),
+            x: pt.x,
             y: 1.2,
-            z: (Math.random() - 0.5) * (ARENA_HALF * 1.5),
+            z: pt.z,
             active: true,
             respawnAt: 0
         });
     }
 }
 
-MAPS.forEach(m => spawnItemsForRoom(`lobby_${m}`, m, 9));
+spawnItemsForRoom('public_lobby', currentPublicMap, 9);
 
 function broadcastToRoom(roomId, data) {
     const frame = encodeFrame(JSON.stringify(data));
@@ -227,12 +341,19 @@ function sendFriendList(email) {
     const friendsInfo = user.friends.map(fEmail => {
         const fUser = usersDB[fEmail];
         const isOnline = Boolean(onlineUsers[fEmail]);
-        const inDuel = isOnline && players[fEmail]?.room.startsWith('duel_');
+        const p = players[fEmail];
+        let status = '离线';
+        if (isOnline && p) {
+            if (p.room === 'menu') status = '主页面';
+            else if (p.room.startsWith('bot_')) status = '人机训练中';
+            else if (p.room.startsWith('duel_')) status = '1v1决斗中';
+            else status = '公共大厅';
+        }
         return {
             email: fEmail,
             username: fUser ? fUser.username : fEmail,
             online: isOnline,
-            status: !isOnline ? '离线' : (inDuel ? '1v1决斗中' : '公共大厅')
+            status
         };
     });
 
@@ -252,42 +373,93 @@ function notifyFriendsStatusChange(email) {
     });
 }
 
-function spawnPlayerInLobby(email, mapId = 'cyber_arena') {
+function setPlayerToMenu(email) {
     const user = usersDB[email];
-    if (!MAPS.includes(mapId)) mapId = 'cyber_arena';
     players[email] = {
         id: email,
         username: user.username,
-        room: `lobby_${mapId}`,
-        mapId,
-        x: (Math.random() - 0.5) * 44,
-        y: 1.7,
-        z: (Math.random() - 0.5) * 44,
-        yaw: 0,
-        pitch: 0,
-        hp: 100,
-        score: 0,
-        color: getRandomColor(),
+        room: 'menu',
+        mapId: currentPublicMap,
+        x: 0, y: 1.7, z: 0, yaw: 0, pitch: 0,
+        hp: 100, score: 0,
+        color: players[email]?.color || getRandomColor(),
         speedBuffUntil: 0,
         damageBuffUntil: 0
     };
+    items = items.filter(it => it.room !== `bot_${email}`);
+    bullets = bullets.filter(b => b.room !== `bot_${email}`);
     notifyFriendsStatusChange(email);
 }
 
-function startDuel(email1, email2, mapId = 'cyber_arena') {
+function enterPublicLobby(email) {
+    const spawn = getSafeRandomSpawn(currentPublicMap);
+    Object.assign(players[email], {
+        room: 'public_lobby',
+        mapId: currentPublicMap,
+        x: spawn.x,
+        y: 1.7,
+        z: spawn.z,
+        hp: 100,
+        speedBuffUntil: 0,
+        damageBuffUntil: 0
+    });
+    notifyFriendsStatusChange(email);
+    onlineUsers[email]?.send({
+        type: 'entered_room',
+        mode: 'public',
+        roomId: 'public_lobby',
+        mapId: currentPublicMap,
+        x: spawn.x,
+        z: spawn.z
+    });
+}
+
+function enterBotRoom(email, chosenMapId) {
+    const mapId = MAPS.includes(chosenMapId) ? chosenMapId : currentPublicMap;
+    const roomId = `bot_${email}`;
+    const spawn = getSafeRandomSpawn(mapId);
+
+    Object.assign(players[email], {
+        room: roomId,
+        mapId,
+        x: spawn.x,
+        y: 1.7,
+        z: spawn.z,
+        hp: 100,
+        score: 0,
+        speedBuffUntil: 0,
+        damageBuffUntil: 0
+    });
+
+    spawnItemsForRoom(roomId, mapId, 6);
+    notifyFriendsStatusChange(email);
+    onlineUsers[email]?.send({
+        type: 'entered_room',
+        mode: 'bot',
+        roomId,
+        mapId,
+        x: spawn.x,
+        z: spawn.z
+    });
+}
+
+function startDuel(email1, email2) {
     const roomId = `duel_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-    if (!MAPS.includes(mapId)) mapId = 'cyber_arena';
+    const mapId = currentPublicMap;
     duelRooms[roomId] = { id: roomId, mapId, p1: email1, p2: email2 };
+
+    const sp1 = getSafeRandomSpawn(mapId);
+    const sp2 = getSafeRandomSpawn(mapId);
 
     if (players[email1]) {
         Object.assign(players[email1], {
-            room: roomId, mapId, x: -32, y: 1.7, z: 0, yaw: -Math.PI / 2, hp: 100, score: 0,
+            room: roomId, mapId, x: sp1.x, y: 1.7, z: sp1.z, yaw: 0, hp: 100, score: 0,
             speedBuffUntil: 0, damageBuffUntil: 0
         });
     }
     if (players[email2]) {
         Object.assign(players[email2], {
-            room: roomId, mapId, x: 32, y: 1.7, z: 0, yaw: Math.PI / 2, hp: 100, score: 0,
+            room: roomId, mapId, x: sp2.x, y: 1.7, z: sp2.z, yaw: Math.PI, hp: 100, score: 0,
             speedBuffUntil: 0, damageBuffUntil: 0
         });
     }
@@ -300,8 +472,8 @@ function startDuel(email1, email2, mapId = 'cyber_arena') {
         roomId,
         mapId,
         winScore: DUEL_WIN_SCORE,
-        p1: { email: email1, username: usersDB[email1].username },
-        p2: { email: email2, username: usersDB[email2].username }
+        p1: { email: email1, username: usersDB[email1].username, x: sp1.x, z: sp1.z },
+        p2: { email: email2, username: usersDB[email2].username, x: sp2.x, z: sp2.z }
     };
 
     onlineUsers[email1]?.send(payload);
@@ -331,7 +503,7 @@ function endDuel(roomId, winnerEmail, reason = 'normal') {
     [p1, p2].forEach(email => {
         onlineUsers[email]?.send(payload);
         if (players[email]) {
-            spawnPlayerInLobby(email, mapId);
+            enterPublicLobby(email);
         }
     });
 
@@ -381,12 +553,12 @@ function handleConnection(ws) {
 
                 currentUserEmail = email;
                 onlineUsers[email] = ws;
-                spawnPlayerInLobby(email, 'cyber_arena');
+                setPlayerToMenu(email);
 
                 ws.send({
                     type: 'login_success',
                     user: { email, username: user.username },
-                    mapId: 'cyber_arena'
+                    voteState: getVoteSummary()
                 });
                 sendFriendList(email);
                 return;
@@ -394,42 +566,60 @@ function handleConnection(ws) {
 
             if (!currentUserEmail || !players[currentUserEmail]) return;
 
-            // 修复：切换公共混战地图（确保状态立即重置并反馈）
-            if (data.type === 'switch_map') {
-                const p = players[currentUserEmail];
-                if (p.room.startsWith('duel_')) {
-                    return ws.send({ type: 'toast', message: '1v1 决斗中无法切换地图' });
+            // 主页面进入多人大厅 / 独立人机房 / 返回主页面
+            if (data.type === 'join_public') {
+                enterPublicLobby(currentUserEmail);
+                return;
+            }
+            if (data.type === 'join_bot_room') {
+                enterBotRoom(currentUserEmail, data.mapId);
+                return;
+            }
+            if (data.type === 'back_to_menu') {
+                const room = players[currentUserEmail].room;
+                if (room.startsWith('duel_') && duelRooms[room]) {
+                    const duel = duelRooms[room];
+                    const winner = duel.p1 === currentUserEmail ? duel.p2 : duel.p1;
+                    endDuel(room, winner, '对方退出返回主页面');
                 }
-                const targetMap = MAPS.includes(data.mapId) ? data.mapId : 'cyber_arena';
-                p.mapId = targetMap;
-                p.room = `lobby_${targetMap}`;
-                p.x = (Math.random() - 0.5) * 44;
-                p.y = 1.7;
-                p.z = (Math.random() - 0.5) * 44;
-                ws.send({ type: 'map_changed', mapId: targetMap, x: p.x, z: p.z });
+                setPlayerToMenu(currentUserEmail);
+                ws.send({ type: 'returned_to_menu', voteState: getVoteSummary() });
                 return;
             }
 
-            // 人机受伤扣血同步（允许玩家与本地 AI 机器人对枪时受击）
+            // 投票切换公共地图
+            if (data.type === 'vote_map') {
+                if (MAPS.includes(data.mapId)) {
+                    mapVotes[currentUserEmail] = data.mapId;
+                    broadcastAllOnline(getVoteSummary());
+                    ws.send({ type: 'toast', message: '投票成功！倒计时结束后最高票地图生效' });
+                }
+                return;
+            }
+
+            // 独立人机房间内的受伤与击杀
             if (data.type === 'bot_damage') {
                 const p = players[currentUserEmail];
+                if (!p.room.startsWith('bot_')) return;
                 const dmg = Math.min(50, Math.max(1, Number(data.damage) || 10));
                 p.hp -= dmg;
                 if (p.hp <= 0) {
+                    const spawn = getSafeRandomSpawn(p.mapId);
                     p.hp = 100;
-                    p.x = (Math.random() - 0.5) * 44;
+                    p.x = spawn.x;
                     p.y = 1.7;
-                    p.z = (Math.random() - 0.5) * 44;
+                    p.z = spawn.z;
+                    ws.send({ type: 'respawn', x: p.x, y: p.y, z: p.z });
                     ws.send({ type: 'kill_feed', killer: data.botName || '🤖 战术机器人', victim: p.username, isDouble: false });
                 }
                 return;
             }
 
-            // 击杀机器人加分同步
             if (data.type === 'bot_killed') {
                 const p = players[currentUserEmail];
+                if (!p.room.startsWith('bot_')) return;
                 p.score += 1;
-                broadcastToRoom(p.room, {
+                ws.send({
                     type: 'kill_feed',
                     killer: p.username,
                     victim: data.botName || '🤖 战术机器人',
@@ -487,14 +677,13 @@ function handleConnection(ws) {
                 const mePlayer = players[currentUserEmail];
                 const targetPlayer = players[targetEmail];
                 if (!onlineUsers[targetEmail] || !targetPlayer) return ws.send({ type: 'toast', message: '对方不在线' });
-                if (!mePlayer.room.startsWith('lobby_') || !targetPlayer.room.startsWith('lobby_')) {
+                if (mePlayer.room.startsWith('duel_') || targetPlayer.room.startsWith('duel_')) {
                     return ws.send({ type: 'toast', message: '你或对方正在决斗中' });
                 }
                 onlineUsers[targetEmail].send({
                     type: 'duel_request',
                     fromEmail: currentUserEmail,
-                    fromUsername: usersDB[currentUserEmail].username,
-                    mapId: mePlayer.mapId
+                    fromUsername: usersDB[currentUserEmail].username
                 });
                 ws.send({ type: 'toast', message: '已发出 1v1 决斗邀请...' });
                 return;
@@ -510,10 +699,7 @@ function handleConnection(ws) {
                         message: `${usersDB[currentUserEmail].username} 拒绝了你的 1v1 邀请`
                     });
                 }
-                if (!players[currentUserEmail].room.startsWith('lobby_') || !players[fromEmail].room.startsWith('lobby_')) {
-                    return ws.send({ type: 'toast', message: '有一方已进入决斗' });
-                }
-                startDuel(fromEmail, currentUserEmail, players[fromEmail].mapId);
+                startDuel(fromEmail, currentUserEmail);
                 return;
             }
 
@@ -529,6 +715,7 @@ function handleConnection(ws) {
 
             if (data.type === 'update') {
                 const p = players[currentUserEmail];
+                if (p.room === 'menu') return;
                 p.x = Math.max(-ARENA_HALF, Math.min(ARENA_HALF, Number(data.x) || 0));
                 p.y = Math.max(1.7, Math.min(25, Number(data.y) || 1.7));
                 p.z = Math.max(-ARENA_HALF, Math.min(ARENA_HALF, Number(data.z) || 0));
@@ -539,6 +726,7 @@ function handleConnection(ws) {
 
             if (data.type === 'shoot') {
                 const p = players[currentUserEmail];
+                if (p.room === 'menu') return;
                 const dirX = -Math.sin(p.yaw) * Math.cos(p.pitch);
                 const dirY = Math.sin(p.pitch);
                 const dirZ = -Math.cos(p.yaw) * Math.cos(p.pitch);
@@ -570,6 +758,9 @@ function handleConnection(ws) {
                 const winner = duel.p1 === currentUserEmail ? duel.p2 : duel.p1;
                 endDuel(p.room, winner, '对手断开连接');
             }
+            items = items.filter(it => it.room !== `bot_${currentUserEmail}`);
+            bullets = bullets.filter(b => b.room !== `bot_${currentUserEmail}`);
+            delete mapVotes[currentUserEmail];
             delete onlineUsers[currentUserEmail];
             delete players[currentUserEmail];
             notifyFriendsStatusChange(currentUserEmail);
@@ -645,26 +836,26 @@ setInterval(() => {
                             }
                         }
                     }
+
+                    const spawn = getSafeRandomSpawn(p.mapId);
                     p.hp = 100;
                     p.speedBuffUntil = 0;
                     p.damageBuffUntil = 0;
-                    if (b.room.startsWith('duel_') && duelRooms[b.room]) {
-                        const duel = duelRooms[b.room];
-                        p.x = email === duel.p1 ? -32 : 32;
-                        p.y = 1.7;
-                        p.z = 0;
-                    } else {
-                        p.x = (Math.random() - 0.5) * 44;
-                        p.y = 1.7;
-                        p.z = (Math.random() - 0.5) * 44;
-                    }
+                    p.x = spawn.x;
+                    p.y = 1.7;
+                    p.z = spawn.z;
+                    onlineUsers[email]?.send({ type: 'respawn', x: p.x, y: p.y, z: p.z });
                 }
                 break;
             }
         }
     }
 
-    const activeRooms = new Set([...MAPS.map(m => `lobby_${m}`), ...Object.keys(duelRooms)]);
+    const activeRooms = new Set(['public_lobby', ...Object.keys(duelRooms)]);
+    for (const email in players) {
+        if (players[email].room.startsWith('bot_')) activeRooms.add(players[email].room);
+    }
+
     activeRooms.forEach(roomId => {
         const roomPlayers = {};
         for (const email in players) {
@@ -691,5 +882,5 @@ setInterval(() => {
 }, 1000 / 60);
 
 server.listen(PORT, () => {
-    console.log(`3D 射击游戏服务器（公共混战 + 1v1 + 人机支持）已启动，端口: ${PORT}`);
+    console.log(`3D 射击游戏服务器（主页面 + 地图投票 + 独立人机房 + 安全复活）已启动，端口: ${PORT}`);
 });
